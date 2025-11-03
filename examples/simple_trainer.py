@@ -851,10 +851,12 @@ class Runner:
                 assert_never(self.cfg.strategy)
 
             # eval the full set
+            # Rendering trajectory (self.render_traj) is used to render a set of camera viewpoints throughout training and save the images or videos, which helps visualize training progress and appearance interpolation. 
+            # It can be safely turned off if you do not need intermediate visualizations or videos by adding a flag (see below):
             if step in [i - 1 for i in cfg.eval_steps]:
                 self.eval(step)
+                print(f"\033[31mconfig.disable_video:{cfg.disable_video}\033[0m")
                 self.render_traj(step)
-
             # run compression
             if cfg.compression is not None and step in [i - 1 for i in cfg.eval_steps]:
                 self.run_compression(step=step)
@@ -886,7 +888,14 @@ class Runner:
         )
         ellipse_time = 0
         metrics = defaultdict(list)
-        for i, data in enumerate(valloader):
+        
+        # tqdm进度条未显示的原因
+        # tqdm需要知道总长度或者显式刷新，且默认只在主进程rank==0时才会显示，或者有时被Jupyter/IDE等影响。
+        # enumerate(valloader) 是一个generator，没有指定总长度，所以tqdm不会显示总进度，一般希望写成：
+        # for i, data in tqdm.tqdm(enumerate(valloader), total=len(valloader)):
+        # 这样tqdm才会显示完整的进度条
+        # 实际修正如下：
+        for i, data in tqdm.tqdm(enumerate(valloader), total=len(valloader), desc="Eval" if world_rank == 0 else None, disable=(world_rank != 0)):
             camtoworlds = data["camtoworld"].to(device)
             Ks = data["K"].to(device)
             pixels = data["image"].to(device) / 255.0

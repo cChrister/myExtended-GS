@@ -4,19 +4,24 @@
 # git+https://github.com/nerfstudio-project/nerfacc
 
 viser
-git+https://github.com/nerfstudio-project/nerfview@4538024fe0d15fd1a0e4d760f3695fc44ca72787
-imageio[ffmpeg]
+# git+https://github.com/nerfstudio-project/nerfview@4538024fe0d15fd1a0e4d760f3695fc44ca72787
+nerview
+# 要在安装 imageio 时同时安装 ffmpeg 插件，可以这样写：
+# pip install "imageio[ffmpeg]"
+# 这会自动为 imageio 安装并配置好视频相关功能（如读写 mp4、avi 等）
+# requirements.txt 中直接写成 imageio[ffmpeg] 即可
 numpy<2.0.0
 scikit-learn
 tqdm
 torchmetrics[image]
-opencv-python
+opencv-python==4.5.5.64
 tyro>=0.8.8
-Pillow
 tensorboard
 tensorly
 pyyaml
 matplotlib
 git+https://github.com/rahul-goel/fused-ssim@328dc9836f513d00c4b5bc38fe30478b4435cbb5
+# https://github.com/rahul-goel/fused-ssim
 git+https://github.com/harry7557558/fused-bilagrid@90f9788e57d3545e3a033c1038bb9986549632fe
+# https://github.com/harry7557558/fused-bilagrid
 splines

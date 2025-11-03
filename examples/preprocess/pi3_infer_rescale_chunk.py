@@ -2,6 +2,9 @@ import os
 import argparse
 import torch
 import roma
+import sys
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../datasets')))
+sys.path.insert(0, '/home/chenxiang/ccode/Extended-GS/thirdparty/Pi3')
 from colmap_util import read_model, get_intrinsics, get_hws, get_extrinsic
 import numpy as np
 import imageio.v2 as imageio
@@ -11,6 +14,7 @@ from sklearn.linear_model import RANSACRegressor, LinearRegression
 import open3d as o3d
 import torch
 from pi3.models.pi3 import Pi3
+# from pi3.utils.basic import load_images_path_as_tensor
 from pi3.utils.basic import load_images_path_as_tensor
 from pi3.utils.geometry import depth_edge
 

@@ -1,6 +1,8 @@
 """Script to download benchmark dataset(s)"""
 
 import os
+os.environ["https_proxy"] = "https://127.0.0.1:57890"
+# os.environ["http_proxy"] = "https://127.0.0.1:57890"
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
