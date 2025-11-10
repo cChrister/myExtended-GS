@@ -39,13 +39,39 @@ def get_med_dist_between_poses(poses):
 
 
 def align_multiple_poses(src_poses, target_poses):
+    """
+    对齐一组源位姿(src_poses)到一组目标位姿(target_poses)，利用刚性点集配准(允许缩放)。
+    通常用于姿态配准，估算最佳旋转、平移和缩放，使两组相机位姿尽量重合。
+
+    参数:
+        src_poses (np.ndarray 或 torch.Tensor): N个源位姿, 形状为 (N, 4, 4) 的4x4变换矩阵。
+        target_poses (np.ndarray 或 torch.Tensor): N个目标位姿, 形状同上。
+
+    返回值:
+        s (torch.Tensor): 最优缩放因子 (标量)。
+        R (torch.Tensor): 最优旋转矩阵 (3x3)。
+        T (torch.Tensor): 最优平移向量 (3, )。
+
+    处理流程:
+        1. 首先断言两组位姿形状一致且为4x4矩阵数组。
+        2. 定义局部函数 center_and_z，提取每个位姿的相机中心及中心指向z轴方向的点，作为对齐用的点集。
+           - 这样既考虑了位姿的中心位置，也考虑了朝向（z方向），避免解的旋转不唯一。
+           - eps用于在中心点基础上加一点z方向偏移，防止所有点共面无法唯一确定旋转。
+        3. 使用 roma.rigid_points_registration 对两组点集做刚性配准(带缩放选项 compute_scaling=True)，
+           得到最佳变换 (旋转R, 平移T, 缩放s)。
+    """
     N = len(src_poses)
     assert src_poses.shape == target_poses.shape == (N, 4, 4)
 
     def center_and_z(poses):
-        eps = get_med_dist_between_poses(poses) / 100
+        # 获取姿态点的相机中心和z轴方向上的一点，用于刚性对齐
+        eps = get_med_dist_between_poses(poses) / 100  # eps是用于制造微小z方向偏移的比例因子
+        # poses[:, :3, 3] 是每一帧的相机位置 (center)
+        # poses[:, :3, 2] 是每一帧的z朝向 (forward)
+        # 得到 center 以及 center+z*eps，共2*N个点
         return torch.cat((poses[:, :3, 3], poses[:, :3, 3] + eps * poses[:, :3, 2]))
 
+    # 利用roma库做刚性(带缩放)配准, 求解src到target的最优变换
     R, T, s = roma.rigid_points_registration(
         center_and_z(src_poses), center_and_z(target_poses), compute_scaling=True
     )
@@ -302,6 +328,7 @@ def main():
                 for start in range(0, len(image_paths), chunk_size):
                     end = min(start + chunk_size, len(image_paths))
                     batch_paths = image_paths[start:end]
+                    batch_paths_image_name = [os.path.basename(p) for p in batch_paths] # 获得文件名（不含路径部分）
                     # Load a sequence of N images into a tensor
                     # imgs shape: (N, 3, H, W).
                     # imgs value: [0, 1]
@@ -322,6 +349,7 @@ def main():
                             predictions[key] = predictions[key].cpu().numpy().squeeze(0)
                     predictions["conf"] = predictions["conf"].squeeze(-1)
                     predictions["depth_map"] = predictions["local_points"][:, :, :, 2]
+                    predictions["names"] = batch_paths_image_name
 
                     # 删除不需要的字段
                     for k in ["points", "local_points"]:
@@ -381,7 +409,11 @@ def main():
         s, R, T = align_multiple_poses(T_wc_list_pi3, camtoworlds_tensor)
         print(f"[Chunk {start}-{end-1}] 缩放因子 s = {s}")
 
-        # resize + stage1 rescale：注意使用 chunk 内的每一帧对应的全局 hws
+        # stage1: resize + stage1 rescale：注意使用 chunk 内的每一帧对应的全局 hws
+        # 这部分代码的作用是：对当前 chunk 里的所有预测深度图进行 resize 和第一次尺度对齐（rescale）。
+        # 具体流程为：遍历 chunk 内每一帧的深度图，将其通过最近邻（INTER_NEAREST）插值 resize 回该帧的原始分辨率（hws[global_idx]），
+        # 然后用与全局相机位姿对齐获得的缩放因子 s 乘以 resize 后的深度，实现统一尺度。
+        # 最后，所有处理后的深度收集到 depths_resized（本 chunk），以及 all_depths_resized（全局所有 chunk）列表。
         depths_resized = []
         for i_local in range(len(predictions["depth_map"])):
             depth = predictions["depth_map"][i_local]
@@ -522,7 +554,9 @@ def main():
             resized_depth[invalid_mask] = 0.0
 
             # 保存 .npy
-            depth_npy_path = os.path.join(depth_dir, f"frame_{global_idx+1:05d}.npy")
+            # depth_npy_path = os.path.join(depth_dir, f"frame_{global_idx+1:05d}.npy")
+            name = predictions["names"][i_local][:-4]
+            depth_npy_path = os.path.join(depth_dir, f"{name}.npy")
             np.save(depth_npy_path, resized_depth)
 
             # 保存可视化 .jpeg

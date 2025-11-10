@@ -210,45 +210,69 @@ def generate_interpolated_path(
     smoothness: float = 0.03,
     rot_weight: float = 0.1,
 ):
-    """Creates a smooth spline path between input keyframe camera poses.
+    """
+    根据关键帧相机位姿，生成一条平滑的样条插值（B样条）路径。
 
-    Spline is calculated with poses in format (position, lookat-point, up-point).
+    样条通过位置、观察点、上方向的组合来计算获得。
 
-    Args:
-      poses: (n, 3, 4) array of input pose keyframes.
-      n_interp: returned path will have n_interp * (n - 1) total poses.
-      spline_degree: polynomial degree of B-spline.
-      smoothness: parameter for spline smoothing, 0 forces exact interpolation.
-      rot_weight: relative weighting of rotation/translation in spline solve.
+    参数说明:
+      poses: (n, 3, 4) 输入的相机关键帧位姿数组。
+      n_interp: 每两帧之间插值的数目，最终返回的路径总数为 n_interp * (n - 1)。
+      spline_degree: B样条的多项式阶数。
+      smoothness: 样条的平滑参数，0 表示严格通过所有关键帧。
+      rot_weight: 在插值中旋转与平移的相对权重。
 
-    Returns:
-      Array of new camera poses with shape (n_interp * (n - 1), 3, 4).
+    返回:
+      新的相机位姿数组，形状为 (n_interp * (n - 1), 3, 4)
     """
 
     def poses_to_points(poses, dist):
-        """Converts from pose matrices to (position, lookat, up) format."""
-        pos = poses[:, :3, -1]
-        lookat = poses[:, :3, -1] - dist * poses[:, :3, 2]
-        up = poses[:, :3, -1] + dist * poses[:, :3, 1]
-        return np.stack([pos, lookat, up], 1)
+        """
+        将相机位姿矩阵转换为 (position, lookat, up) 格式。
+        position: 相机位置
+        lookat: 观察点（视线方向上的一个点）
+        up: 上方向上的一个点
+        """
+        pos = poses[:, :3, -1]                          # 相机位置
+        lookat = poses[:, :3, -1] - dist * poses[:, :3, 2]  # 计算观察点：沿 -z 方向
+        up = poses[:, :3, -1] + dist * poses[:, :3, 1]      # 计算上方向点：沿 +y 方向
+        return np.stack([pos, lookat, up], 1)           # 组合成 (N, 3, 3)
 
     def points_to_poses(points):
-        """Converts from (position, lookat, up) format to pose matrices."""
+        """
+        将 (position, lookat, up) 格式转换回相机位姿矩阵。
+        p: 相机位置
+        l: 观察点
+        u: 上方向点
+        """
+        # 利用 viewmatrix 生成 (3, 4) 的相机矩阵
         return np.array([viewmatrix(p - l, u - p, p) for p, l, u in points])
 
     def interp(points, n, k, s):
-        """Runs multidimensional B-spline interpolation on the input points."""
+        """
+        在给定的点集上做多维B样条插值。
+
+        points: (N, 3, 3)
+        n: 期望总插值点数
+        k: 样条阶数
+        s: 平滑参数
+
+        返回插值后的点集，形状 (n, 3, 3)
+        """
         sh = points.shape
-        pts = np.reshape(points, (sh[0], -1))
-        k = min(k, sh[0] - 1)
-        tck, _ = scipy.interpolate.splprep(pts.T, k=k, s=s)
-        u = np.linspace(0, 1, n, endpoint=False)
-        new_points = np.array(scipy.interpolate.splev(u, tck))
+        pts = np.reshape(points, (sh[0], -1))   # 展平成二维
+        k = min(k, sh[0] - 1)                   # B样条的阶数不能大于点数-1
+        tck, _ = scipy.interpolate.splprep(pts.T, k=k, s=s)   # 做样条拟合
+        u = np.linspace(0, 1, n, endpoint=False)              # 均匀采样
+        new_points = np.array(scipy.interpolate.splev(u, tck))    # 计算插值结果
         new_points = np.reshape(new_points.T, (n, sh[1], sh[2]))
         return new_points
 
+    # 先把相机矩阵转换成 (位置, 观察点, 上方向点) 格式
     points = poses_to_points(poses, dist=rot_weight)
+    # 在这些点上做插值，获得更多平滑的新点
     new_points = interp(
         points, n_interp * (points.shape[0] - 1), k=spline_degree, s=smoothness
     )
+    # 再将插值后的点集转回相机矩阵
     return points_to_poses(new_points)

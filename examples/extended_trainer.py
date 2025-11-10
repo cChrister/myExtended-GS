@@ -88,7 +88,7 @@ class Config:
     # Steps to save the model as ply
     ply_steps: List[int] = field(default_factory=lambda: [30_000])
     # Whether to disable video generation during training and evaluation
-    disable_video: bool = True
+    disable_video: bool = False
 
     # Initialization strategy
     init_type: str = "sfm"
@@ -1017,7 +1017,7 @@ class Runner:
 
             # eval the full set
             if step in [i - 1 for i in cfg.eval_steps]:
-                self.eval(step)
+                # self.eval(step)
                 self.render_traj(step)
 
             # run compression
@@ -1051,7 +1051,10 @@ class Runner:
         )
         ellipse_time = 0
         metrics = defaultdict(list)
-        for i, data in enumerate(valloader):
+
+        from tqdm import tqdm  # Add at top if not already imported
+        valloader_length = len(valloader)
+        for i, data in enumerate(tqdm(valloader, desc="Evaluating", disable=(world_rank != 0), total=valloader_length)):
             camtoworlds = data["camtoworld"].to(device)
             Ks = data["K"].to(device)
             pixels = data["image"].to(device) / 255.0
@@ -1130,34 +1133,41 @@ class Runner:
 
     @torch.no_grad()
     def render_traj(self, step: int):
-        """Entry for trajectory rendering."""
+        """轨迹渲染的入口函数"""
         if self.cfg.disable_video:
+            # 如果配置禁止生成视频，则直接返回
             return
-        print("Running trajectory rendering...")
+        print("Running trajectory rendering...")  # 输出正在渲染轨迹
         cfg = self.cfg
         device = self.device
 
+        # 取5:-5范围的相机位姿，避免两端的外插
         camtoworlds_all = self.parser.camtoworlds[5:-5]
         if cfg.render_traj_path == "interp":
+            # 若指定轨迹为插值轨迹，则生成插值路径
             camtoworlds_all = generate_interpolated_path(
                 camtoworlds_all, 1
             )  # [N, 3, 4]
         elif cfg.render_traj_path == "ellipse":
+            # 若指定轨迹为椭圆轨迹，则生成椭圆路径，轨迹高度为所有相机z方向均值
             height = camtoworlds_all[:, 2, 3].mean()
             camtoworlds_all = generate_ellipse_path_z(
                 camtoworlds_all, height=height
             )  # [N, 3, 4]
         elif cfg.render_traj_path == "spiral":
+            # 若指定轨迹为螺旋轨迹，则生成螺旋路径
             camtoworlds_all = generate_spiral_path(
                 camtoworlds_all,
                 bounds=self.parser.bounds * self.scene_scale,
                 spiral_scale_r=self.parser.extconf["spiral_radius_scale"],
             )
         else:
+            # 不支持的轨迹类型抛出异常
             raise ValueError(
                 f"Render trajectory type not supported: {cfg.render_traj_path}"
             )
 
+        # [N, 3, 4] -> [N, 4, 4]  补齐最后一行用于齐次坐标
         camtoworlds_all = np.concatenate(
             [
                 camtoworlds_all,
@@ -1168,18 +1178,34 @@ class Runner:
             axis=1,
         )  # [N, 4, 4]
 
+        # 转为tensor，放到device上
         camtoworlds_all = torch.from_numpy(camtoworlds_all).float().to(device)
+        # 取第一个相机内参
         K = torch.from_numpy(list(self.parser.Ks_dict.values())[0]).float().to(device)
+        # 获取图像宽高
         width, height = list(self.parser.imsize_dict.values())[0]
 
-        # save to video
+        # 保存路径为视频
         video_dir = f"{cfg.result_dir}/videos"
         os.makedirs(video_dir, exist_ok=True)
-        writer = imageio.get_writer(f"{video_dir}/traj_{step}.mp4", fps=30)
+        writer = imageio.get_writer(f"{video_dir}/traj_{step}.mp4", fps=2, macro_block_size=4)
         for i in tqdm.trange(len(camtoworlds_all), desc="Rendering trajectory"):
             camtoworlds = camtoworlds_all[i : i + 1]
+            camtoworlds2 = camtoworlds_all[i : i + 1].clone()
+            # 在左目相机坐标系的x轴方向平移0.2（基线0.2），作为右目相机（右目在左目的右侧）
+            baseline = 0.04
+            R = camtoworlds2[..., :3, :3]
+            delta_t = torch.matmul(R, torch.tensor([baseline, 0.0, 0.0], device=R.device, dtype=R.dtype).unsqueeze(-1)).squeeze(-1)  # 计算世界坐标系中的平移增量 (形状: ..., 3)
+            camtoworlds2[..., :3, 3] += delta_t  # 更新平移向量 t
             Ks = K[None]
+            # 将当前camtoworld矩阵（[1,4,4]）转换为[16,1]，写入se3_matrix_camera.txt
+            se3_flat = camtoworlds.reshape(-1, 1).cpu().numpy()  # [16,1]
+            se3_flat2 = camtoworlds2.reshape(-1,1).cpu().numpy()
+            with open(os.path.join(video_dir, "se3_matrix_camera.txt"), "a") as f:
+                np.savetxt(f, se3_flat.T, fmt="%.8f")  # 每行存一帧的[16]值
+                np.savetxt(f, se3_flat2.T, fmt="%.8f")
 
+            # 使用rasterize_splats进行渲染，获得颜色和深度
             renders, _, _ = self.rasterize_splats(
                 camtoworlds=camtoworlds,
                 Ks=Ks,
@@ -1190,17 +1216,38 @@ class Runner:
                 far_plane=cfg.far_plane,
                 render_mode="RGB+ED",
             )  # [1, H, W, 4]
-            colors = torch.clamp(renders[..., 0:3], 0.0, 1.0)  # [1, H, W, 3]
-            depths = renders[..., 3:4]  # [1, H, W, 1]
-            depths = (depths - depths.min()) / (depths.max() - depths.min())
-            canvas_list = [colors, depths.repeat(1, 1, 1, 3)]
-
-            # write images
+            colors = torch.clamp(renders[..., 0:3], 0.0, 1.0)  # [1, H, W, 3]，限制色彩范围
+            depths = renders[..., 3:4]  # [1, H, W, 1]，取出深度通道
+            depths = (depths - depths.min()) / (depths.max() - depths.min())  # 归一化深度
+            canvas_list = [colors, depths.repeat(1, 1, 1, 3)]  # 颜色与深度拼接
+            # 写入帧到视频
             canvas = torch.cat(canvas_list, dim=2).squeeze(0).cpu().numpy()
             canvas = (canvas * 255).astype(np.uint8)
-            writer.append_data(canvas)
+
+            # 使用rasterize_splats进行渲染，获得颜色和深度
+            renders2, _, _ = self.rasterize_splats(
+                camtoworlds=camtoworlds2,
+                Ks=Ks,
+                width=width,
+                height=height,
+                sh_degree=cfg.sh_degree,
+                near_plane=cfg.near_plane,
+                far_plane=cfg.far_plane,
+                render_mode="RGB+ED",
+            )  # [1, H, W, 4]
+            colors2 = torch.clamp(renders2[..., 0:3], 0.0, 1.0)  # [1, H, W, 3]，限制色彩范围
+            depths2 = renders2[..., 3:4]  # [1, H, W, 1]，取出深度通道
+            depths2 = (depths2 - depths2.min()) / (depths2.max() - depths2.min())  # 归一化深度
+            canvas_list2 = [colors2, depths2.repeat(1, 1, 1, 3)]  # 颜色与深度拼接
+            # 写入帧到视频
+            canvas2 = torch.cat(canvas_list2, dim=2).squeeze(0).cpu().numpy()
+            canvas2 = (canvas2 * 255).astype(np.uint8)
+            # 把canvas和canvas2在高度（即 axis=0）方向拼接
+            canvas_cat = np.concatenate([canvas, canvas2], axis=0)
+
+            writer.append_data(canvas_cat)
         writer.close()
-        print(f"Video saved to {video_dir}/traj_{step}.mp4")
+        print(f"Video saved to {video_dir}/traj_{step}.mp4")  # 输出保存路径
 
     @torch.no_grad()
     def run_compression(self, step: int):
